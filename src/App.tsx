@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   clearDemoDatabase,
@@ -7,9 +7,10 @@ import {
   getOrCreateSettings,
   populateDemoDatabase,
   requestPersistentStorage,
+  startCrisis,
+  updateSettings,
 } from './db/database';
 import { addDays, toLocalDateKey } from './utils/dates';
-import type { Attack } from './types/diary';
 import { syncMissingWeather } from './services/weather';
 import { FirstRun } from './components/FirstRun';
 import { TodayView } from './components/TodayView';
@@ -29,7 +30,26 @@ export function App() {
   const [showRedFlags, setShowRedFlags] = useState(false);
   const [showMedications, setShowMedications] = useState(false);
 
+  const [todayKey, setTodayKey] = useState(() => toLocalDateKey(new Date()));
+  const [initError, setInitError] = useState<unknown>(null);
+
   const activeDb = demoMode ? demoDb : db;
+
+  // L'app resta aperta per giorni: al ritorno in primo piano «oggi» va ricalcolato,
+  // altrimenti la notte di oggi finirebbe scritta sulla giornata di ieri.
+  useEffect(() => {
+    const refresh = () => setTodayKey(toLocalDateKey(new Date()));
+    const timer = window.setInterval(refresh, 30000);
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('focus', refresh);
+    window.addEventListener('pageshow', refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('pageshow', refresh);
+    };
+  }, []);
 
   useEffect(() => {
     void (async () => {
@@ -38,7 +58,7 @@ export function App() {
       if (s.onboardingDone && s.weatherEnabled && navigator.onLine) {
         await syncMissingWeather(s);
       }
-    })();
+    })().catch(setInitError);
 
     const onOnline = async () => {
       const s = await db.settings.get('main');
@@ -70,7 +90,6 @@ export function App() {
     }
   };
 
-  const todayKey = toLocalDateKey(new Date());
   const yesterdayKey = addDays(todayKey, -1);
   const todayEntry = dayEntries.find((d) => d.date === todayKey);
   const yesterdayEntry = dayEntries.find((d) => d.date === yesterdayKey);
@@ -79,6 +98,8 @@ export function App() {
   const crisisToRender = activeCrisisId
     ? attacks.find((a) => a.id === activeCrisisId)
     : undefined;
+
+  if (initError) throw initError;
 
   if (!settings) {
     return (
@@ -98,7 +119,7 @@ export function App() {
             cycleEnabled,
             weatherEnabled,
           };
-          await db.settings.put(updated);
+          await updateSettings({ onboardingDone: true, cycleEnabled, weatherEnabled });
           if (weatherEnabled && navigator.onLine) {
             void syncMissingWeather(updated);
           }
@@ -108,17 +129,9 @@ export function App() {
   }
 
   const handleStartCrisis = async () => {
-    const id =
-      typeof crypto !== 'undefined' && crypto.randomUUID
-        ? crypto.randomUUID()
-        : `crisi-${Date.now()}`;
-    const newAttack: Attack = {
-      id,
-      start: new Date().toISOString(),
-      intensity: [],
-    };
-    await activeDb.attacks.put(newAttack);
-    setActiveCrisisId(id);
+    // Una crisi vera non deve mai finire nella demo, che si svuota all'uscita.
+    if (demoMode) await handleToggleDemo();
+    setActiveCrisisId(await startCrisis(db));
   };
 
   return (
@@ -139,6 +152,7 @@ export function App() {
           </div>
         )}
 
+        <Fragment key={demoMode ? 'demo' : 'diario'}>
         {showMedications ? (
           <MedicationsView
             medications={medications}
@@ -150,6 +164,8 @@ export function App() {
           <>
             {tab === 'oggi' && (
               <TodayView
+                todayKey={todayKey}
+                dayEntries={dayEntries}
                 todayEntry={todayEntry}
                 yesterdayEntry={yesterdayEntry}
                 openAttack={openAttack}
@@ -203,6 +219,7 @@ export function App() {
             )}
           </>
         )}
+        </Fragment>
       </main>
 
       <nav className="fixed bottom-0 inset-x-0 z-30 border-t border-zinc-800 bg-[#0d1015]/95 safe-bottom">
@@ -237,6 +254,7 @@ export function App() {
 
       {crisisToRender && (
         <CrisisMode
+          key={crisisToRender.id}
           attack={crisisToRender}
           settings={settings}
           medications={medications}

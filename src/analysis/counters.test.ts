@@ -85,4 +85,44 @@ describe('Contatori 30 giorni e soglie farmaci', () => {
     expect(rows[0].avgIntensity).toBe(6);
     expect(rows[0].avgDurationHours).toBe(4);
   });
+
+  it('avvisa con classi diverse prese in giorni diversi', () => {
+    const ref = new Date('2026-12-20T12:00:00');
+    const intakes: Intake[] = Array.from({ length: 9 }, (_, i) => ({
+      id: `x${i}`,
+      medicationId: i < 5 ? 'm1' : 'm2',
+      time: `2026-12-0${i + 1}T10:00:00`,
+    }));
+    const res = compute30DayCounters([], meds, intakes, ref);
+    expect(res.acuteDaysByClass.some((c) => c.warningTriggered)).toBe(false);
+    expect(res.mixedAcuteClassesDays).toBe(9);
+    expect(res.anyOveruseWarning).toBe(true);
+  });
+
+  it('una crisi dimenticata aperta non conta per settimane', () => {
+    const ref = new Date('2026-12-20T12:00:00');
+    const open: Attack = { id: 'o', start: '2026-12-01T10:00:00', intensity: [] };
+    expect(compute30DayCounters([open], [], [], ref).headacheDays).toBe(4);
+    open.intensity = [{ time: '2026-12-06T10:00:00', value: 5 }];
+    expect(compute30DayCounters([open], [], [], ref).headacheDays).toBe(9);
+  });
+
+  it('il riepilogo del report parte dal giorno dichiarato, non da inizio mese', () => {
+    const attack = (d: string): Attack => ({
+      id: d,
+      start: `${d}T10:00:00`,
+      end: `${d}T12:00:00`,
+      intensity: [],
+    });
+    const rows = computeMonthlyBreakdown(
+      [],
+      ['2026-12-01', '2026-12-10', '2027-01-01'].map(attack),
+      [],
+      [],
+      2,
+      new Date('2027-01-02T12:00:00'),
+      '2026-12-04'
+    );
+    expect(rows.map((r) => r.headacheDays)).toEqual([1, 1]);
+  });
 });

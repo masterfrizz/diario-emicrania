@@ -121,12 +121,14 @@ type FactorDef = {
     medianWakeMinutes: number | undefined;
     cycleStartDates: Set<string>;
     firstAttackStartToday: Date | undefined;
+    lag: 0 | 1 | 2;
   }) => boolean | undefined;
 };
 
-function isBeforeAttack(dateKey: string, hhmm: string | undefined, attackStart?: Date): boolean {
-  if (!attackStart) return true;
-  if (!hhmm) return false;
+/** Un pasto saltato non ha un orario: si usa quello in cui di solito sarebbe finito. */
+const USUAL_MEAL_END: Record<string, string> = { colazione: '10:00', pranzo: '14:30', cena: '21:30' };
+
+function isBeforeAttack(dateKey: string, hhmm: string, attackStart: Date): boolean {
   return combineDateAndHHMM(dateKey, hhmm).getTime() < attackStart.getTime();
 }
 
@@ -305,13 +307,17 @@ export function computeCorrelations(
       category: 'Dieta',
       allowLag0: true,
       evaluate: ({ factorDate, entry, firstAttackStartToday }) => {
-        if (!entry?.meals || entry.meals.length === 0) return undefined;
-        const skipped = entry.meals.filter((m) => m.skipped);
+        const mainMeals = (entry?.meals ?? []).filter((m) => m.type !== 'spuntini');
+        if (mainMeals.length === 0) return undefined;
+        const skipped = mainMeals.filter((m) => m.skipped);
         if (skipped.length === 0) return false;
-        if (firstAttackStartToday) {
-          return skipped.some((m) => isBeforeAttack(factorDate, m.time, firstAttackStartToday));
-        }
-        return true;
+        if (!firstAttackStartToday) return true;
+        // Saltato solo dopo l'inizio della crisi: può esserne l'effetto, quindi non si conta.
+        return skipped.some((m) =>
+          isBeforeAttack(factorDate, USUAL_MEAL_END[m.type], firstAttackStartToday)
+        )
+          ? true
+          : undefined;
       },
     },
     {
@@ -326,14 +332,16 @@ export function computeCorrelations(
       label: '3 o più caffè/tè/energy drink',
       category: 'Bevande',
       allowLag0: true,
-      evaluate: ({ factorDate, entry, firstAttackStartToday }) => {
+      evaluate: ({ factorDate, entry, firstAttackStartToday, lag }) => {
         if (entry?.caffeine?.count === undefined) return undefined;
-        const high = entry.caffeine.count >= 3;
-        if (!high) return false;
-        if (firstAttackStartToday) {
-          return isBeforeAttack(factorDate, entry.caffeine.lastTime, firstAttackStartToday);
-        }
-        return true;
+        if (entry.caffeine.count < 3) return false;
+        if (lag !== 0) return true;
+        // Nello stesso giorno serve l'ora, con o senza crisi: altrimenti il confronto è falsato.
+        if (!entry.caffeine.lastTime) return undefined;
+        if (!firstAttackStartToday) return true;
+        return isBeforeAttack(factorDate, entry.caffeine.lastTime, firstAttackStartToday)
+          ? true
+          : undefined;
       },
     },
     {
@@ -406,7 +414,7 @@ export function computeCorrelations(
       allowLag0: false,
       premonitoryCandidate: id === 'cioccolato',
       evaluate: ({ entry }) => {
-        if (!entry?.eveningDone && !entry?.foodTags) return undefined;
+        if (!entry?.eveningDone) return undefined;
         return (entry.foodTags ?? []).includes(id);
       },
     });
@@ -420,7 +428,7 @@ export function computeCorrelations(
       category: 'Ambiente',
       allowLag0: false,
       evaluate: ({ entry }) => {
-        if (!entry?.eveningDone && !entry?.factors) return undefined;
+        if (!entry?.eveningDone) return undefined;
         return (entry.factors ?? []).includes(id);
       },
     });
@@ -461,6 +469,7 @@ export function computeCorrelations(
           medianWakeMinutes,
           cycleStartDates,
           firstAttackStartToday: earliestAttack,
+          lag,
         });
 
         if (present === undefined) continue;
@@ -596,7 +605,10 @@ export function computeCorrelations(
   };
 }
 
-export function generateSyntheticDemoData(): { dayEntries: DayEntry[]; attacks: Attack[] } {
+export function generateSyntheticDemoData(baseDate = '2026-06-01'): {
+  dayEntries: DayEntry[];
+  attacks: Attack[];
+} {
   const dayEntries: DayEntry[] = [];
   const attacks: Attack[] = [];
   let seed = 421337;
@@ -605,7 +617,6 @@ export function generateSyntheticDemoData(): { dayEntries: DayEntry[]; attacks: 
     return seed / 4294967296;
   };
 
-  const baseDate = '2026-06-01';
   for (let i = 0; i < 90; i++) {
     const date = addDays(baseDate, i);
     const shortSleep = i % 5 === 0;

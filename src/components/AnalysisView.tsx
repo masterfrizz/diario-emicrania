@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import { useMemo } from 'react';
 import {
   Bar,
   BarChart,
@@ -123,6 +123,14 @@ export function AnalysisView({
                 </span>
               </div>
             ))
+          )}
+          {counters.mixedAcuteClassesDays > 0 && (
+            <div className="flex items-center justify-between text-xs text-zinc-300">
+              <span>Tutte le classi insieme</span>
+              <span>
+                <strong>{counters.mixedAcuteClassesDays}</strong> gg (soglia 10/mese oltre 3 mesi)
+              </span>
+            </div>
           )}
           {counters.anyOveruseWarning && (
             <p className="text-xs text-amber-200 bg-amber-950/30 border border-amber-900/50 rounded-lg p-2.5 mt-2">
@@ -268,7 +276,7 @@ export function AnalysisView({
                   Fattori che non sembrano collegati ({unlinked.length})
                 </summary>
                 <div className="mt-2 space-y-2">
-                  {unlinked.slice(0, 20).map((r) => (
+                  {unlinked.map((r) => (
                     <p key={`${r.factorId}-${r.lagDays}`} className="text-xs text-zinc-400">
                       {r.summaryText} (2×2: {r.contingencyCounts.a}/{r.contingencyCounts.b} vs{' '}
                       {r.contingencyCounts.c}/{r.contingencyCounts.d})

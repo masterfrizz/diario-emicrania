@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState, type ChangeEvent } from 'react';
 import type {
   AppSettings,
   Attack,
@@ -14,10 +14,13 @@ import {
   exportDaysCsv,
   importBackupPayload,
   markBackupCompleted,
+  tagIdFromLabel,
+  updateSettings,
   validateBackupPayload,
   wipeAllData,
 } from '../db/database';
-import { generateDoctorReportPdf } from '../services/pdfReport';
+import { toLocalDateKey } from '../utils/dates';
+import { clearAllDrafts } from '../utils/useDraft';
 import { getRoundedBrowserLocation, syncMissingWeather } from '../services/weather';
 
 const LIST_LABELS: Record<TagListKey, string> = {
@@ -56,17 +59,25 @@ export function BackupSettingsView({
   const [manageTagsKey, setManageTagsKey] = useState<TagListKey | null>(null);
   const [newTagText, setNewTagText] = useState('');
   const [pdfMonths, setPdfMonths] = useState<1 | 3 | 6>(3);
-  const [questions, setQuestions] = useState(settings.doctorQuestions ?? '');
+  const [editedQuestions, setEditedQuestions] = useState<string | null>(null);
+  const questions = editedQuestions ?? settings.doctorQuestions ?? '';
+  const saveQuestions = async () => {
+    if (editedQuestions !== null) {
+      await updateSettings({ doctorQuestions: editedQuestions }, targetDb);
+    }
+  };
   const [weatherLoading, setWeatherLoading] = useState(false);
 
   const shareOrDownloadBlob = async (filename: string, blob: Blob) => {
     const file = new File([blob], filename, { type: blob.type });
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
       try {
-        await navigator.share({ files: [file], title: filename });
+        // Senza «title»: iOS lo salverebbe come secondo file di testo.
+        await navigator.share({ files: [file] });
         return true;
-      } catch {
-        return false;
+      } catch (e) {
+        if (e instanceof DOMException && e.name === 'AbortError') return false;
+        // Condivisione non riuscita: si passa allo scaricamento normale.
       }
     }
     const url = URL.createObjectURL(blob);
@@ -74,12 +85,13 @@ export function BackupSettingsView({
     a.href = url;
     a.download = filename;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 60000);
     return true;
   };
 
   const handleGeneratePdf = async () => {
-    await targetDb.settings.put({ ...settings, doctorQuestions: questions });
+    await saveQuestions();
+    const { generateDoctorReportPdf } = await import('../services/pdfReport');
     const blob = await generateDoctorReportPdf({
       months: pdfMonths,
       dayEntries,
@@ -89,14 +101,14 @@ export function BackupSettingsView({
       settings,
       doctorQuestions: questions,
     });
-    const stamp = new Date().toISOString().slice(0, 10);
-    await shareOrDownloadBlob(`report-emicrania-${pdfMonths}m-${stamp}.pdf`, blob);
-    setStatusMsg('Report PDF generato.');
+    const stamp = toLocalDateKey(new Date());
+    const ok = await shareOrDownloadBlob(`report-emicrania-${pdfMonths}m-${stamp}.pdf`, blob);
+    setStatusMsg(ok ? 'Report PDF generato.' : 'Report non condiviso.');
   };
 
   const handleExportJson = async () => {
     const payload = await createBackupPayload(targetDb);
-    const dateStamp = new Date().toISOString().slice(0, 10);
+    const dateStamp = toLocalDateKey(new Date());
     const ok = await shareOrDownloadBlob(
       `diario-emicrania-backup-${dateStamp}.json`,
       new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
@@ -104,20 +116,22 @@ export function BackupSettingsView({
     if (ok) {
       await markBackupCompleted(targetDb);
       setStatusMsg('Backup JSON esportato.');
+    } else {
+      setStatusMsg('Backup annullato: nessuna copia salvata.');
     }
   };
 
   const handleExportCsv = async () => {
     const csv = await exportDaysCsv(targetDb);
-    const dateStamp = new Date().toISOString().slice(0, 10);
-    await shareOrDownloadBlob(
+    const dateStamp = toLocalDateKey(new Date());
+    const ok = await shareOrDownloadBlob(
       `diario-emicrania-${dateStamp}.csv`,
       new Blob([csv], { type: 'text/csv;charset=utf-8' })
     );
-    setStatusMsg('CSV per Excel esportato.');
+    setStatusMsg(ok ? 'CSV per Excel esportato.' : 'Esportazione annullata.');
   };
 
-  const handleFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFilePick = async (e: ChangeEvent<HTMLInputElement>) => {
     setImportError(null);
     setPendingImport(null);
     setConfirmReplaceImport(false);
@@ -140,7 +154,14 @@ export function BackupSettingsView({
 
   const confirmImport = async (mode: 'merge' | 'replace') => {
     if (!pendingImport) return;
-    await importBackupPayload(pendingImport, mode, targetDb);
+    try {
+      await importBackupPayload(pendingImport, mode, targetDb);
+    } catch {
+      setImportError('Importazione non riuscita: i dati che avevi sono rimasti come prima.');
+      return;
+    }
+    clearAllDrafts();
+    setEditedQuestions(null);
     setPendingImport(null);
     setConfirmReplaceImport(false);
     setStatusMsg(
@@ -153,27 +174,27 @@ export function BackupSettingsView({
     let nextSettings = settings;
     if (!nextSettings.weatherEnabled) {
       nextSettings = { ...nextSettings, weatherEnabled: true };
-      await targetDb.settings.put(nextSettings);
+      await updateSettings({ weatherEnabled: true }, targetDb);
     }
     if (!nextSettings.weatherLocation) {
       try {
         const loc = await getRoundedBrowserLocation();
         nextSettings = { ...nextSettings, weatherLocation: loc };
-        await targetDb.settings.put(nextSettings);
+        await updateSettings({ weatherLocation: loc }, targetDb);
       } catch (e) {
         setStatusMsg(e instanceof Error ? e.message : 'Posizione non concessa.');
         setWeatherLoading(false);
         return;
       }
     }
-    const res = await syncMissingWeather(nextSettings);
+    const res = await syncMissingWeather(nextSettings, targetDb);
     setWeatherLoading(false);
     if (res.error) setStatusMsg(`Meteo: ${res.error}`);
     else setStatusMsg(`Meteo aggiornato (${res.updatedCount} giorni recuperati).`);
   };
 
   const toggleSetting = async (field: 'cycleEnabled' | 'weatherEnabled') => {
-    await targetDb.settings.put({ ...settings, [field]: !settings[field] });
+    await updateSettings({ [field]: !settings[field] }, targetDb);
   };
 
   const moveTag = async (key: TagListKey, idx: number, dir: -1 | 1) => {
@@ -181,38 +202,37 @@ export function BackupSettingsView({
     const target = idx + dir;
     if (target < 0 || target >= list.length) return;
     [list[idx], list[target]] = [list[target], list[idx]];
-    await targetDb.settings.put({
-      ...settings,
-      customLists: { ...settings.customLists, [key]: list },
-    });
+    await updateSettings(
+      { customLists: { ...settings.customLists, [key]: list } },
+      targetDb
+    );
   };
 
   const toggleTagHidden = async (key: TagListKey, idx: number) => {
     const list = settings.customLists[key].map((item, i) =>
       i === idx ? { ...item, hidden: !item.hidden } : item
     );
-    await targetDb.settings.put({
-      ...settings,
-      customLists: { ...settings.customLists, [key]: list },
-    });
+    await updateSettings(
+      { customLists: { ...settings.customLists, [key]: list } },
+      targetDb
+    );
   };
 
   const addTag = async (key: TagListKey) => {
     const label = newTagText.trim();
     if (!label) return;
-    const id = label
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '_')
-      .replace(/^_|_$/g, '');
+    const id = tagIdFromLabel(label);
     const list = settings.customLists[key];
     if (!list.some((x) => x.id === id)) {
-      await targetDb.settings.put({
-        ...settings,
-        customLists: {
-          ...settings.customLists,
-          [key]: [...list, { id, label, hidden: false }],
+      await updateSettings(
+        {
+          customLists: {
+            ...settings.customLists,
+            [key]: [...list, { id, label, hidden: false }],
+          },
         },
-      });
+        targetDb
+      );
     }
     setNewTagText('');
   };
@@ -233,7 +253,7 @@ export function BackupSettingsView({
         className="w-full min-h-[56px] rounded-xl border border-zinc-800 bg-[#13171d] px-4 flex items-center justify-between text-sm font-medium text-zinc-100"
       >
         <span>Farmaci (anagrafica e sollievo 2h)</span>
-        <span className="text-zinc-400">{medications.length} in elenco →</span>
+        <span className="text-zinc-400">{medications.filter((m) => !m.archived).length} in elenco →</span>
       </button>
 
       <section className="rounded-xl border border-zinc-800 bg-[#11151b] p-4 space-y-3">
@@ -259,7 +279,8 @@ export function BackupSettingsView({
         <textarea
           rows={3}
           value={questions}
-          onChange={(e) => setQuestions(e.target.value)}
+          onChange={(e) => setEditedQuestions(e.target.value)}
+          onBlur={() => void saveQuestions()}
           placeholder="Note e domande da portare alla visita neurologica..."
           className="w-full rounded-lg border border-zinc-800 bg-[#0b0d10] p-3 text-sm text-zinc-100"
         />
@@ -314,7 +335,12 @@ export function BackupSettingsView({
               <li>Esportato il: {new Date(pendingImport.exportedAt).toLocaleString('it-IT')}</li>
               <li>Giorni registrati: {pendingImport.data.dayEntries.length}</li>
               <li>Crisi registrate: {pendingImport.data.attacks.length}</li>
+              <li>Farmaci presi: {pendingImport.data.intakes.length}</li>
             </ul>
+            <p className="text-xs text-zinc-400">
+              «Unisci» aggiunge ciò che manca e non cancella nulla. «Sostituisci» elimina ciò che c&apos;è
+              ora.
+            </p>
             {!confirmReplaceImport ? (
               <div className="flex gap-2">
                 <button
@@ -564,6 +590,7 @@ export function BackupSettingsView({
                 type="button"
                 onClick={async () => {
                   await wipeAllData(targetDb);
+                  clearAllDrafts();
                   setWipeStep(0);
                   setStatusMsg('Tutti i dati locali sono stati cancellati.');
                 }}

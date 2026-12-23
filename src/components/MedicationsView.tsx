@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import type { Intake, Medication } from '../types/diary';
-import { db } from '../db/database';
+import { db, newId, removeMedication } from '../db/database';
 import { formatDateIt, formatTimeIt, toLocalDateKey } from '../utils/dates';
 
 const MED_CLASSES: Medication['class'][] = [
@@ -38,10 +38,7 @@ export function MedicationsView({
   const handleAddMed = async () => {
     const clean = name.trim();
     if (!clean) return;
-    const id =
-      typeof crypto !== 'undefined' && crypto.randomUUID
-        ? crypto.randomUUID()
-        : `med-${Date.now()}`;
+    const id = newId('med');
     await targetDb.medications.put({
       id,
       name: clean,
@@ -56,10 +53,7 @@ export function MedicationsView({
   const handleLogIntake = async () => {
     const med = medications.find((m) => m.id === logMedId);
     if (!med) return;
-    const id =
-      typeof crypto !== 'undefined' && crypto.randomUUID
-        ? crypto.randomUUID()
-        : `int-${Date.now()}`;
+    const id = newId('int');
     await targetDb.intakes.put({
       id,
       medicationId: med.id,
@@ -71,11 +65,16 @@ export function MedicationsView({
   };
 
   const twoHoursAgo = Date.now() - 2 * 3600 * 1000;
-  const pendingRelief = intakes
-    .filter((i) => !i.relief2h && new Date(i.time).getTime() <= twoHoursAgo)
-    .sort((a, b) => b.time.localeCompare(a.time));
-
   const medMap = new Map(medications.map((m) => [m.id, m]));
+  const listed = medications.filter((m) => !m.archived);
+  const pendingRelief = intakes
+    .filter(
+      (i) =>
+        !i.relief2h &&
+        !medMap.get(i.medicationId)?.preventive &&
+        new Date(i.time).getTime() <= twoHoursAgo
+    )
+    .sort((a, b) => b.time.localeCompare(a.time));
 
   return (
     <div className="space-y-5 pb-6">
@@ -143,7 +142,7 @@ export function MedicationsView({
         </section>
       )}
 
-      {medications.length > 0 && (
+      {listed.length > 0 && (
         <section className="rounded-xl border border-zinc-800 bg-[#11151b] p-4 space-y-3">
           <h3 className="text-sm font-semibold uppercase tracking-wide text-zinc-400">
             Registra assunzione adesso
@@ -158,7 +157,7 @@ export function MedicationsView({
             className="min-h-[48px] w-full rounded-lg border border-zinc-800 bg-[#0b0d10] px-3 text-sm text-zinc-100"
           >
             <option value="">Seleziona farmaco...</option>
-            {medications.map((m) => (
+            {listed.map((m) => (
               <option key={m.id} value={m.id}>
                 {m.name} ({m.class})
               </option>
@@ -190,13 +189,13 @@ export function MedicationsView({
           Anagrafica farmaci
         </h3>
 
-        {medications.length === 0 ? (
+        {listed.length === 0 ? (
           <p className="text-xs text-zinc-400">
             Nessun farmaco in elenco. Aggiungi qui i tuoi farmaci al bisogno o di prevenzione.
           </p>
         ) : (
           <div className="space-y-2">
-            {medications.map((m) => (
+            {listed.map((m) => (
               <div
                 key={m.id}
                 className="rounded-lg border border-zinc-800 bg-[#0d1015] p-3 flex items-center justify-between gap-2"
@@ -222,7 +221,7 @@ export function MedicationsView({
                     <button
                       type="button"
                       onClick={async () => {
-                        await targetDb.medications.delete(m.id);
+                        await removeMedication(m.id, targetDb);
                         setConfirmDeleteId(null);
                       }}
                       className="min-h-[48px] rounded bg-red-950 px-3 text-xs text-red-200"

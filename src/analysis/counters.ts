@@ -167,15 +167,9 @@ export function compute30DayCounters(
   }
   acuteDaysByClass.sort((a, b) => b.daysCount - a.daysCount);
 
-  const totalAcuteDaysSet = new Set<string>();
-  let multiClassDays = 0;
-  for (const [dKey, clsSet] of classesByDay.entries()) {
-    totalAcuteDaysSet.add(dKey);
-    if (clsSet.size >= 2) multiClassDays++;
-  }
-  const mixedAcuteClassesDays =
-    multiClassDays > 0 && classesByDay.size >= 8 ? totalAcuteDaysSet.size : multiClassDays;
-  const mixedAcuteWarning = multiClassDays > 0 && totalAcuteDaysSet.size >= 8;
+  // Con più classi nello stesso mese conta il totale dei giorni, anche se prese in giorni diversi.
+  const mixedAcuteClassesDays = daysByClass.size >= 2 ? classesByDay.size : 0;
+  const mixedAcuteWarning = mixedAcuteClassesDays >= 8;
 
   const anyOveruseWarning =
     mixedAcuteWarning || acuteDaysByClass.some((c) => c.warningTriggered);
@@ -224,7 +218,9 @@ export function computeMonthlyBreakdown(
   intakes: Intake[],
   medications: Medication[],
   monthsBack: number,
-  referenceNow: Date = new Date()
+  referenceNow: Date = new Date(),
+  /** Primo giorno da contare: serve al report, che parte a metà mese. */
+  fromKey = ''
 ): MonthlySummaryRow[] {
   const medById = new Map(medications.map((m) => [m.id, m]));
   const rows: MonthlySummaryRow[] = [];
@@ -238,14 +234,18 @@ export function computeMonthlyBreakdown(
     const year = d.getFullYear();
     const month = d.getMonth();
     const monthKey = `${year}-${String(month + 1).padStart(2, '0')}`;
-    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const lastDay = new Date(year, month + 1, 0).getDate();
+    const inRange = (key: string) => key.startsWith(monthKey) && key >= fromKey;
+    const daysInMonth = Array.from({ length: lastDay }, (_, i) => i + 1).filter((n) =>
+      inRange(`${monthKey}-${String(n).padStart(2, '0')}`)
+    ).length;
     const label = d.toLocaleDateString('it-IT', {
       month: 'short',
       year: '2-digit',
     });
 
     const compiledInMonth = dayEntries.filter(
-      (e) => e.date.startsWith(monthKey) && (e.morningDone || e.eveningDone)
+      (e) => inRange(e.date) && (e.morningDone || e.eveningDone)
     ).length;
 
     const headacheSet = new Set<string>();
@@ -255,7 +255,7 @@ export function computeMonthlyBreakdown(
 
     for (const a of attacks) {
       const covered = getAttackCoveredDays(a, referenceNow);
-      const inMonth = covered.filter((c) => c.startsWith(monthKey));
+      const inMonth = covered.filter(inRange);
       if (inMonth.length === 0) continue;
 
       const isMig = hasMigraineFeatures(a);
@@ -264,7 +264,7 @@ export function computeMonthlyBreakdown(
         if (isMig) migraineSet.add(c);
       }
 
-      if (toLocalDateKey(a.start).startsWith(monthKey)) {
+      if (inRange(toLocalDateKey(a.start))) {
         if (a.intensity.length > 0) {
           intensities.push(Math.max(...a.intensity.map((i) => i.value)));
         }
@@ -281,7 +281,7 @@ export function computeMonthlyBreakdown(
       const med = medById.get(i.medicationId);
       if (!med || med.preventive) continue;
       const dKey = toLocalDateKey(i.time);
-      if (dKey.startsWith(monthKey)) acuteMedSet.add(dKey);
+      if (inRange(dKey)) acuteMedSet.add(dKey);
     }
 
     rows.push({

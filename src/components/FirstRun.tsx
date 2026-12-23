@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 
 export function FirstRun({
   onComplete,
@@ -8,10 +8,22 @@ export function FirstRun({
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [cycleEnabled, setCycleEnabled] = useState(false);
   const [weatherEnabled, setWeatherEnabled] = useState(false);
+  const inSafariTab =
+    /iPhone|iPad/.test(navigator.userAgent) &&
+    !window.matchMedia('(display-mode: standalone)').matches &&
+    (navigator as Navigator & { standalone?: boolean }).standalone !== true;
 
   return (
     <div className="min-h-screen bg-[#0b0d10] p-6 safe-top safe-bottom flex flex-col justify-between">
       <div className="mx-auto w-full max-w-md space-y-6 pt-6">
+        {inSafariTab && (
+          <div className="rounded-xl border border-amber-900/60 bg-amber-950/25 p-4 text-sm leading-relaxed text-amber-200">
+            <strong>Prima installa l&apos;app.</strong> Tocca Condividi in Safari, poi «Aggiungi alla
+            schermata Home», e apri il diario dall&apos;icona. Ciò che scrivi qui in Safari non passa
+            all&apos;app installata.
+          </div>
+        )}
+
         <p className="text-xs text-zinc-400">Schermata {step} di 3</p>
 
         {step === 1 && (

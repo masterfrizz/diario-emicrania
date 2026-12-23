@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
+import { useDraft } from '../utils/useDraft';
 import type { DayEntry } from '../types/diary';
-import { db, saveDayEntry } from '../db/database';
-import { calculateSleepHours } from '../utils/dates';
-import { NullableScale, TriStateToggle } from './FormControls';
+import { db, patchDayEntry } from '../db/database';
+import { calculateSleepHours, formatDateIt } from '../utils/dates';
+import { FormNotice, NullableScale, TriStateToggle } from './FormControls';
 
 export function MorningCheckIn({
   date,
@@ -17,9 +18,16 @@ export function MorningCheckIn({
   targetDb?: typeof db;
   onDone: () => void;
 }) {
-  const [sleep, setSleep] = useState<NonNullable<DayEntry['sleep']>>(
+  const {
+    value: sleep,
+    setValue: setSleep,
+    restored,
+    clearDraft,
+  } = useDraft<NonNullable<DayEntry['sleep']>>(
+    `notte:${targetDb.name}:${date}`,
     initialEntry?.sleep ?? {}
   );
+  const [saveError, setSaveError] = useState(false);
 
   const updateSleep = (patch: Partial<NonNullable<DayEntry['sleep']>>) => {
     setSleep((prev) => {
@@ -34,34 +42,33 @@ export function MorningCheckIn({
 
   const applyYesterday = () => {
     if (!yesterdayEntry?.sleep) return;
-    setSleep({
-      bed: yesterdayEntry.sleep.bed,
-      wake: yesterdayEntry.sleep.wake,
-      hours: yesterdayEntry.sleep.hours,
-    });
+    const { bed, wake, hours } = yesterdayEntry.sleep;
+    setSleep((prev) => ({ ...prev, bed, wake, hours }));
   };
 
   const handleSave = async () => {
-    const base: DayEntry = initialEntry ?? {
-      date,
-      morningDone: true,
-      eveningDone: false,
-    };
-    await saveDayEntry(
-      {
-        ...base,
-        sleep,
-        morningDone: true,
-      },
-      targetDb
-    );
+    try {
+      await patchDayEntry(date, { sleep, morningDone: true }, targetDb);
+    } catch {
+      setSaveError(true);
+      return;
+    }
+    clearDraft();
+    onDone();
+  };
+
+  const handleCancel = () => {
+    clearDraft();
     onDone();
   };
 
   return (
     <div className="space-y-5 pb-6">
       <div className="flex items-center justify-between gap-2">
-        <h2 className="text-lg font-semibold text-zinc-100">Com&apos;è andata la notte</h2>
+        <div>
+          <p className="text-xs text-zinc-400">Notte prima di {formatDateIt(date)}</p>
+          <h2 className="text-lg font-semibold text-zinc-100">Com&apos;è andata la notte</h2>
+        </div>
         {yesterdayEntry?.sleep && (
           <button
             type="button"
@@ -170,10 +177,12 @@ export function MorningCheckIn({
         </label>
       )}
 
+      <FormNotice restored={restored} saveError={saveError} />
+
       <div className="flex gap-3 pt-2">
         <button
           type="button"
-          onClick={onDone}
+          onClick={handleCancel}
           className="min-h-[52px] flex-1 rounded-xl border border-zinc-800 bg-[#13171d] text-sm text-zinc-300"
         >
           Annulla

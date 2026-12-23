@@ -1,4 +1,4 @@
-import { db } from '../db/database';
+import { db, updateSettings } from '../db/database';
 import type { AppSettings, DayEntry } from '../types/diary';
 import { addDays, toLocalDateKey } from '../utils/dates';
 
@@ -63,7 +63,9 @@ function aggregateDailyFromHourly(data: OpenMeteoHourlyResponse) {
     if (!b.temps.length || !b.press.length) continue;
     const pressure = avg(b.press);
     const prevBucket = byDay.get(addDays(d, -1));
-    const prevPressure = prevBucket?.press.length ? avg(prevBucket.press) : pressure;
+    // Senza il giorno prima la variazione è sconosciuta, non zero.
+    if (!prevBucket?.press.length) continue;
+    const prevPressure = avg(prevBucket.press);
 
     result.set(d, {
       temp: avg(b.temps),
@@ -75,7 +77,10 @@ function aggregateDailyFromHourly(data: OpenMeteoHourlyResponse) {
   return result;
 }
 
-export async function syncMissingWeather(settings: AppSettings): Promise<{
+export async function syncMissingWeather(
+  settings: AppSettings,
+  targetDb: typeof db = db
+): Promise<{
   updatedCount: number;
   error?: string;
 }> {
@@ -87,7 +92,7 @@ export async function syncMissingWeather(settings: AppSettings): Promise<{
   if (!coords) {
     try {
       coords = await getRoundedBrowserLocation();
-      await db.settings.put({ ...settings, weatherLocation: coords });
+      await updateSettings({ weatherLocation: coords }, targetDb);
     } catch (e) {
       return {
         updatedCount: 0,
@@ -110,7 +115,7 @@ export async function syncMissingWeather(settings: AppSettings): Promise<{
 
     const todayKey = toLocalDateKey(new Date());
     const minCutoff = addDays(todayKey, -90);
-    const allEntries = await db.dayEntries.toArray();
+    const allEntries = await targetDb.dayEntries.toArray();
     const olderMissing = allEntries.filter(
       (e) =>
         e.date >= minCutoff &&
@@ -141,7 +146,6 @@ export async function syncMissingWeather(settings: AppSettings): Promise<{
     }
 
     let updatedCount = 0;
-    const existingMap = new Map(allEntries.map((e) => [e.date, e]));
 
     const targetDates = new Set<string>([
       todayKey,
@@ -151,18 +155,16 @@ export async function syncMissingWeather(settings: AppSettings): Promise<{
     for (const dKey of targetDates) {
       const w = weatherMap.get(dKey);
       if (!w) continue;
-      const existing = existingMap.get(dKey);
-      if (existing && existing.weather) continue;
-
-      await db.dayEntries.put({
-        ...(existing ?? {
-          date: dKey,
-          morningDone: false,
-          eveningDone: false,
-        }),
-        weather: w,
+      // Rilegge la giornata al momento di scrivere: potrebbe essere stata compilata intanto.
+      await targetDb.transaction('rw', targetDb.dayEntries, async () => {
+        const existing = await targetDb.dayEntries.get(dKey);
+        if (existing?.weather) return;
+        await targetDb.dayEntries.put({
+          ...(existing ?? { date: dKey, morningDone: false, eveningDone: false }),
+          weather: w,
+        });
+        updatedCount++;
       });
-      updatedCount++;
     }
 
     return { updatedCount };

@@ -1,14 +1,14 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import type { AppSettings, Attack, Intake, Medication } from '../types/diary';
-import { db } from '../db/database';
-import { combineDateAndHHMM, formatTimeIt, isoToLocalDateAndHHMM } from '../utils/dates';
-import { TriStateToggle } from './FormControls';
+import { db, newId, recordIntensity } from '../db/database';
+import { formatTimeIt, isoToLocalInput, localInputToIso } from '../utils/dates';
+import { LiveInput, TriStateToggle } from './FormControls';
 
 const HEAD_ZONES = [
   { id: 'fronte', label: 'Fronte', x: 75, y: 24, w: 50, h: 26 },
   { id: 'occhi', label: 'Occhi', x: 75, y: 54, w: 50, h: 24 },
-  { id: 'tempia_sx', label: 'Tempia sx', x: 35, y: 42, w: 34, h: 36 },
-  { id: 'tempia_dx', label: 'Tempia dx', x: 131, y: 42, w: 34, h: 36 },
+  { id: 'tempia_sx', label: 'Tempia sx', x: 20, y: 42, w: 51, h: 36 },
+  { id: 'tempia_dx', label: 'Tempia dx', x: 129, y: 42, w: 51, h: 36 },
   { id: 'sinistra', label: 'Sinistra', x: 25, y: 84, w: 46, h: 48 },
   { id: 'destra', label: 'Destra', x: 129, y: 84, w: 46, h: 48 },
   { id: 'nuca', label: 'Nuca', x: 75, y: 136, w: 50, h: 34 },
@@ -33,8 +33,14 @@ export function CrisisMode({
   onOpenRedFlags: () => void;
   onOpenMedsManager: () => void;
 }) {
-  const [showDetails, setShowDetails] = useState(false);
+  const [showDetails, setShowDetails] = useState(
+    !attack.end && Date.now() - new Date(attack.start).getTime() > 24 * 3600 * 1000
+  );
   const [showMedPicker, setShowMedPicker] = useState(false);
+  const [startText, setStartText] = useState(isoToLocalInput(attack.start));
+  const [endText, setEndText] = useState(isoToLocalInput(attack.end));
+  const [timeError, setTimeError] = useState<string | null>(null);
+  const acuteMeds = medications.filter((m) => !m.preventive && !m.archived);
 
   const latestIntensity =
     attack.intensity.length > 0 ? attack.intensity[attack.intensity.length - 1].value : undefined;
@@ -46,18 +52,18 @@ export function CrisisMode({
     await targetDb.attacks.update(attack.id, patch);
   };
 
+  /** Parte sempre dal dato salvato: due tocchi veloci non si annullano a vicenda. */
+  const modifyAttack = async (change: (a: Attack) => void) => {
+    await targetDb.attacks.where('id').equals(attack.id).modify(change);
+  };
+
   const handleSetIntensity = async (value: number) => {
-    const next = [...attack.intensity, { time: new Date().toISOString(), value }];
-    await updateAttack({ intensity: next });
+    await recordIntensity(attack.id, value, targetDb);
   };
 
   const handleQuickTakeMed = async (med: Medication) => {
-    const id =
-      typeof crypto !== 'undefined' && crypto.randomUUID
-        ? crypto.randomUUID()
-        : `int-${Date.now()}`;
     await targetDb.intakes.put({
-      id,
+      id: newId('int'),
       medicationId: med.id,
       attackId: attack.id,
       time: new Date().toISOString(),
@@ -75,17 +81,31 @@ export function CrisisMode({
     field: 'location' | 'quality' | 'symptoms' | 'prodrome',
     val: string
   ) => {
-    const current = attack[field] ?? [];
-    const next = current.includes(val) ? current.filter((x) => x !== val) : [...current, val];
-    await updateAttack({ [field]: next });
+    await modifyAttack((a) => {
+      const current = a[field] ?? [];
+      a[field] = current.includes(val) ? current.filter((x) => x !== val) : [...current, val];
+    });
+  };
+
+  const saveTimes = async (nextStart: string, nextEnd: string) => {
+    setStartText(nextStart);
+    setEndText(nextEnd);
+    const start = localInputToIso(nextStart);
+    const end = localInputToIso(nextEnd);
+    const limit = new Date(Date.now() + 60000).toISOString();
+    if (!start) setTimeError("Manca l'inizio: resta salvato quello di prima.");
+    else if (start > limit || (end && end > limit))
+      setTimeError('Orario nel futuro: non ancora salvato.');
+    else if (end && end <= start) setTimeError("La fine è prima dell'inizio: non ancora salvato.");
+    else {
+      setTimeError(null);
+      await updateAttack({ start, end });
+    }
   };
 
   const visibleSymptoms = settings.customLists.symptoms.filter((i) => !i.hidden);
   const visibleProdrome = settings.customLists.prodrome.filter((i) => !i.hidden);
   const visibleAura = settings.customLists.auraKinds.filter((i) => !i.hidden);
-
-  const startLocal = isoToLocalDateAndHHMM(attack.start);
-  const endLocal = attack.end ? isoToLocalDateAndHHMM(attack.end) : undefined;
 
   return (
     <div className="fixed inset-0 z-40 overflow-y-auto bg-[#040406] text-zinc-200 safe-top safe-bottom">
@@ -146,7 +166,7 @@ export function CrisisMode({
 
           {showMedPicker && (
             <div className="rounded-xl border border-zinc-800 bg-[#0a0b0e] p-3 space-y-2">
-              {medications.filter((m) => !m.preventive).length === 0 ? (
+              {acuteMeds.length === 0 ? (
                 <div className="space-y-2">
                   <p className="text-xs text-zinc-400">
                     Nessun farmaco al bisogno ancora salvato.
@@ -161,9 +181,7 @@ export function CrisisMode({
                 </div>
               ) : (
                 <div className="space-y-2">
-                  {medications
-                    .filter((m) => !m.preventive)
-                    .map((med) => (
+                  {acuteMeds.map((med) => (
                       <button
                         key={med.id}
                         type="button"
@@ -173,7 +191,7 @@ export function CrisisMode({
                         <span>{med.name}</span>
                         <span className="text-xs text-zinc-400">{med.dose ?? med.class}</span>
                       </button>
-                    ))}
+                  ))}
                 </div>
               )}
             </div>
@@ -212,38 +230,32 @@ export function CrisisMode({
 
         {showDetails && (
           <div className="space-y-5 rounded-xl border border-zinc-800/80 bg-[#0a0b0e] p-4">
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3">
               <label className="space-y-1">
-                <span className="text-xs text-zinc-400 block">Ora inizio</span>
+                <span className="text-xs text-zinc-400 block">Inizio</span>
                 <input
-                  type="time"
-                  value={startLocal.time}
-                  onChange={(e) => {
-                    if (!e.target.value) return;
-                    const dt = combineDateAndHHMM(startLocal.date, e.target.value);
-                    void updateAttack({ start: dt.toISOString() });
-                  }}
+                  type="datetime-local"
+                  value={startText}
+                  onChange={(e) => void saveTimes(e.target.value, endText)}
                   className="min-h-[48px] w-full rounded-lg border border-zinc-800 bg-[#111318] px-2 text-sm text-zinc-100"
                 />
               </label>
               <label className="space-y-1">
-                <span className="text-xs text-zinc-400 block">Ora fine</span>
+                <span className="text-xs text-zinc-400 block">Fine (vuota se dura ancora)</span>
                 <input
-                  type="time"
-                  value={endLocal?.time ?? ''}
-                  onChange={(e) => {
-                    if (!e.target.value) {
-                      void updateAttack({ end: undefined });
-                      return;
-                    }
-                    const refDate = endLocal?.date ?? startLocal.date;
-                    const dt = combineDateAndHHMM(refDate, e.target.value);
-                    void updateAttack({ end: dt.toISOString() });
-                  }}
+                  type="datetime-local"
+                  value={endText}
+                  onChange={(e) => void saveTimes(startText, e.target.value)}
                   className="min-h-[48px] w-full rounded-lg border border-zinc-800 bg-[#111318] px-2 text-sm text-zinc-100"
                 />
               </label>
             </div>
+
+            {timeError && (
+              <p role="alert" className="text-sm text-amber-200">
+                {timeError}
+              </p>
+            )}
 
             <div className="space-y-2">
               <p className="text-sm font-medium text-zinc-200">Dove fa male? (tocca le zone)</p>
@@ -363,13 +375,15 @@ export function CrisisMode({
                     <button
                       key={a.id}
                       type="button"
-                      onClick={() => {
-                        const prev = attack.aura?.kinds ?? [];
-                        const next = prev.includes(a.id)
-                          ? prev.filter((x) => x !== a.id)
-                          : [...prev, a.id];
-                        updateAttack({ aura: { ...attack.aura, kinds: next } });
-                      }}
+                      onClick={() =>
+                        modifyAttack((cur) => {
+                          const prev = cur.aura?.kinds ?? [];
+                          const kinds = prev.includes(a.id)
+                            ? prev.filter((x) => x !== a.id)
+                            : [...prev, a.id];
+                          cur.aura = { ...cur.aura, kinds };
+                        })
+                      }
                       className={`min-h-[48px] rounded-lg border px-3 text-sm ${
                         active
                           ? 'border-slate-400 bg-slate-700 text-zinc-100'
@@ -384,16 +398,17 @@ export function CrisisMode({
               {(attack.aura?.kinds?.length ?? 0) > 0 && (
                 <div className="flex items-center gap-3 pt-1">
                   <label className="text-xs text-zinc-400">Durata aura (minuti):</label>
-                  <input
+                  <LiveInput
                     type="number"
                     inputMode="numeric"
-                    value={attack.aura?.minutes ?? ''}
-                    onChange={(e) =>
-                      updateAttack({
-                        aura: {
-                          kinds: attack.aura?.kinds ?? [],
-                          minutes: e.target.value ? Number(e.target.value) : undefined,
-                        },
+                    aria-label="Durata aura in minuti"
+                    initial={attack.aura?.minutes?.toString() ?? ''}
+                    onCommit={(v) =>
+                      modifyAttack((cur) => {
+                        cur.aura = {
+                          kinds: cur.aura?.kinds ?? [],
+                          minutes: v ? Number(v) : undefined,
+                        };
                       })
                     }
                     className="min-h-[48px] w-24 rounded-lg border border-zinc-800 bg-[#111318] px-3 text-sm text-zinc-100"
@@ -463,12 +478,11 @@ export function CrisisMode({
               <label className="text-sm font-medium text-zinc-200 block">
                 Causa sospettata da te (facoltativa)
               </label>
-              <input
+              <LiveInput
                 type="text"
-                value={attack.suspectedCause ?? ''}
-                onChange={(e) =>
-                  updateAttack({ suspectedCause: e.target.value || undefined })
-                }
+                aria-label="Causa sospettata"
+                initial={attack.suspectedCause ?? ''}
+                onCommit={(v) => updateAttack({ suspectedCause: v || undefined })}
                 placeholder="Es. poco sonno, vento, pranzo saltato..."
                 className="min-h-[48px] w-full rounded-lg border border-zinc-800 bg-[#111318] px-3 text-sm text-zinc-100"
               />

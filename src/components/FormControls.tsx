@@ -1,4 +1,4 @@
-import React from 'react';
+import { useState } from 'react';
 
 export function NullableScale({
   label,
@@ -88,4 +88,45 @@ export function TriStateToggle({
       </div>
     </div>
   );
+}
+
+/** Mostra subito ciò che si scrive, senza aspettare il database (che farebbe perdere lettere). */
+export function LiveInput({
+  initial,
+  onCommit,
+  ...rest
+}: {
+  initial: string;
+  onCommit: (value: string) => void;
+  type?: 'text' | 'number';
+  inputMode?: 'text' | 'numeric';
+  placeholder?: string;
+  className?: string;
+  'aria-label'?: string;
+}) {
+  const [text, setText] = useState(initial);
+  return (
+    <input
+      {...rest}
+      value={text}
+      onChange={(e) => {
+        setText(e.target.value);
+        onCommit(e.target.value);
+      }}
+    />
+  );
+}
+
+export function FormNotice({ restored, saveError }: { restored: boolean; saveError: boolean }) {
+  if (saveError) {
+    return (
+      <p role="alert" className="text-sm text-amber-200">
+        Salvataggio non riuscito. Ciò che hai scritto è ancora qui: riprova tra poco.
+      </p>
+    );
+  }
+  if (restored) {
+    return <p className="text-xs text-zinc-400">Ripresa la bozza che non avevi ancora salvato.</p>;
+  }
+  return null;
 }

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import type {
   AppSettings,
   Attack,
@@ -6,7 +6,7 @@ import type {
   Intake,
   Medication,
 } from '../types/diary';
-import { db } from '../db/database';
+import { db, newId } from '../db/database';
 import {
   addDays,
   combineDateAndHHMM,
@@ -18,6 +18,7 @@ import {
 import { MorningCheckIn } from './MorningCheckIn';
 import { EveningCheckIn } from './EveningCheckIn';
 import { NullableScale } from './FormControls';
+import { DayIntakes } from './DayIntakes';
 
 const WEEKDAYS = ['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'];
 
@@ -48,6 +49,7 @@ export function CalendarView({
   const [retroStart, setRetroStart] = useState('10:00');
   const [retroEnd, setRetroEnd] = useState('15:00');
   const [retroIntensity, setRetroIntensity] = useState<number | undefined>(undefined);
+  const [retroError, setRetroError] = useState<string | null>(null);
   const [confirmDeleteAttackId, setConfirmDeleteAttackId] = useState<string | null>(null);
 
   const entryMap = useMemo(() => new Map(dayEntries.map((d) => [d.date, d])), [dayEntries]);
@@ -57,9 +59,9 @@ export function CalendarView({
     const intMap = new Map<string, number>();
     const byDay = new Map<string, Attack[]>();
     for (const a of attacks) {
-      const val = a.intensity.length ? Math.max(...a.intensity.map((i) => i.value)) : 1;
+      const val = a.intensity.length ? Math.max(...a.intensity.map((i) => i.value)) : -1;
       for (const d of getAttackCoveredDays(a)) {
-        intMap.set(d, Math.max(intMap.get(d) ?? 0, val));
+        intMap.set(d, Math.max(intMap.get(d) ?? -1, val));
         const list = byDay.get(d) ?? [];
         list.push(a);
         byDay.set(d, list);
@@ -122,17 +124,22 @@ export function CalendarView({
     const dayIntakes = intakes.filter((i) => toLocalDateKey(i.time) === selectedDay);
 
     const handleSaveRetroAttack = async () => {
+      if (!retroStart || !retroEnd) {
+        setRetroError('Servono ora di inizio e di fine.');
+        return;
+      }
       const startDt = combineDateAndHHMM(selectedDay, retroStart);
       let endDt = combineDateAndHHMM(selectedDay, retroEnd);
       if (endDt.getTime() <= startDt.getTime()) {
         endDt = combineDateAndHHMM(addDays(selectedDay, 1), retroEnd);
       }
-      const id =
-        typeof crypto !== 'undefined' && crypto.randomUUID
-          ? crypto.randomUUID()
-          : `retro-${Date.now()}`;
+      if (endDt.getTime() > Date.now()) {
+        setRetroError('La fine è nel futuro. Se la crisi è in corso, avviala dalla schermata Oggi.');
+        return;
+      }
+      setRetroError(null);
       await targetDb.attacks.put({
-        id,
+        id: newId('crisi'),
         start: startDt.toISOString(),
         end: endDt.toISOString(),
         intensity:
@@ -239,6 +246,14 @@ export function CalendarView({
                 value={retroIntensity}
                 onChange={setRetroIntensity}
               />
+              <p className="text-xs text-zinc-400">
+                Se la fine è prima dell&apos;inizio, vale per il giorno dopo.
+              </p>
+              {retroError && (
+                <p role="alert" className="text-sm text-amber-200">
+                  {retroError}
+                </p>
+              )}
               <button
                 type="button"
                 onClick={handleSaveRetroAttack}
@@ -311,20 +326,13 @@ export function CalendarView({
           )}
         </section>
 
-        <section className="rounded-xl border border-zinc-800 bg-[#11151b] p-4 space-y-2">
-          <h3 className="text-sm font-semibold text-zinc-200">Farmaci del giorno</h3>
-          {dayIntakes.length === 0 ? (
-            <p className="text-xs text-zinc-400">Nessun farmaco registrato in questa data.</p>
-          ) : (
-            dayIntakes.map((i) => (
-              <div key={i.id} className="text-xs text-zinc-300">
-                • {formatTimeIt(i.time)} — {medMap.get(i.medicationId)?.name ?? 'Farmaco'}{' '}
-                {i.dose ? `(${i.dose})` : ''}
-                {i.relief2h ? ` · sollievo 2h: ${i.relief2h}` : ''}
-              </div>
-            ))
-          )}
-        </section>
+        <DayIntakes
+          key={selectedDay}
+          date={selectedDay}
+          intakes={dayIntakes}
+          medications={medications}
+          targetDb={targetDb}
+        />
       </div>
     );
   }
@@ -369,8 +377,10 @@ export function CalendarView({
           const hasMed = medDaysSet.has(dKey);
 
           let cellStyle = 'border-dashed border-zinc-800 bg-[#0b0d10] text-zinc-500';
-          if (maxInt !== undefined && maxInt > 0) {
-            if (maxInt >= 7) {
+          if (maxInt !== undefined) {
+            if (maxInt < 0) {
+              cellStyle = 'border-slate-500 bg-slate-800/70 text-zinc-100';
+            } else if (maxInt >= 7) {
               cellStyle = 'border-red-900/70 bg-red-950/55 text-zinc-100';
             } else if (maxInt >= 4) {
               cellStyle = 'border-amber-800/70 bg-amber-950/45 text-zinc-100';
@@ -385,8 +395,9 @@ export function CalendarView({
             <button
               key={dKey}
               type="button"
+              disabled={dKey > toLocalDateKey(now)}
               onClick={() => setSelectedDay(dKey)}
-              className={`min-h-[48px] rounded-lg border flex flex-col items-center justify-center relative text-sm font-medium ${cellStyle}`}
+              className={`min-h-[48px] rounded-lg border flex flex-col items-center justify-center relative text-sm font-medium disabled:opacity-40 ${cellStyle}`}
             >
               <span>{day}</span>
               {hasMed && (
@@ -410,7 +421,7 @@ export function CalendarView({
         </div>
         <div className="flex items-center gap-2">
           <span className="w-4 h-4 rounded border border-yellow-900 bg-yellow-950/35" />
-          <span>Lieve (1–3)</span>
+          <span>Lieve (0–3)</span>
         </div>
         <div className="flex items-center gap-2">
           <span className="w-4 h-4 rounded border border-amber-800 bg-amber-950/45" />
@@ -419,6 +430,10 @@ export function CalendarView({
         <div className="flex items-center gap-2">
           <span className="w-4 h-4 rounded border border-red-900 bg-red-950/55" />
           <span>Forte (7–10)</span>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="w-4 h-4 rounded border border-slate-500 bg-slate-800/70" />
+          <span>Crisi, intensità non indicata</span>
         </div>
         <div className="flex items-center gap-2">
           <span className="w-4 text-center text-slate-300">●</span>

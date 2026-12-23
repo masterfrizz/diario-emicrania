@@ -1,5 +1,3 @@
-import React from 'react';
-
 export function RedFlagsModal({ onClose }: { onClose: () => void }) {
   return (
     <div className="fixed inset-0 z-50 flex flex-col bg-[#080a0d] p-5 safe-top safe-bottom overflow-y-auto">

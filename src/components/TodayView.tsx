@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import type { AppSettings, Attack, DayEntry, Intake, Medication } from '../types/diary';
 import { db } from '../db/database';
 import { addDays, formatDateIt, formatTimeIt, toLocalDateKey } from '../utils/dates';
@@ -6,6 +6,8 @@ import { MorningCheckIn } from './MorningCheckIn';
 import { EveningCheckIn } from './EveningCheckIn';
 
 export function TodayView({
+  todayKey,
+  dayEntries,
   todayEntry,
   yesterdayEntry,
   openAttack,
@@ -19,6 +21,8 @@ export function TodayView({
   onGoToBackup,
   onOpenMedications,
 }: {
+  todayKey: string;
+  dayEntries: DayEntry[];
   todayEntry?: DayEntry;
   yesterdayEntry?: DayEntry;
   openAttack?: Attack;
@@ -32,10 +36,14 @@ export function TodayView({
   onGoToBackup: () => void;
   onOpenMedications: () => void;
 }) {
-  const [editing, setEditing] = useState<'none' | 'morning' | 'evening'>('none');
-  const todayKey = toLocalDateKey(new Date());
+  const [editing, setEditing] = useState<{ kind: 'morning' | 'evening'; date: string } | null>(null);
+  const yesterdayKey = addDays(todayKey, -1);
+  const openHours = openAttack
+    ? (Date.now() - new Date(openAttack.start).getTime()) / 3600000
+    : 0;
 
   const backupOverdue = (() => {
+    if (dayEntries.length === 0) return false;
     if (!settings.lastBackupAt) return true;
     const diffDays =
       (Date.now() - new Date(settings.lastBackupAt).getTime()) / (1000 * 60 * 60 * 24);
@@ -45,30 +53,24 @@ export function TodayView({
   const medMap = new Map(medications.map((m) => [m.id, m]));
   const twoHoursAgo = Date.now() - 2 * 3600 * 1000;
   const pendingRelief = intakes.filter(
-    (i) => !i.relief2h && new Date(i.time).getTime() <= twoHoursAgo
+    (i) =>
+      !i.relief2h &&
+      !medMap.get(i.medicationId)?.preventive &&
+      new Date(i.time).getTime() <= twoHoursAgo
   );
 
-  if (editing === 'morning') {
+  if (editing) {
+    // La data è quella di quando il modulo è stato aperto: a mezzanotte non cambia sotto le dita.
+    const Form = editing.kind === 'morning' ? MorningCheckIn : EveningCheckIn;
     return (
-      <MorningCheckIn
-        date={todayKey}
-        initialEntry={todayEntry}
-        yesterdayEntry={yesterdayEntry}
-        targetDb={targetDb}
-        onDone={() => setEditing('none')}
-      />
-    );
-  }
-
-  if (editing === 'evening') {
-    return (
-      <EveningCheckIn
-        date={todayKey}
-        initialEntry={todayEntry}
-        yesterdayEntry={yesterdayEntry}
+      <Form
+        key={`${editing.kind}-${editing.date}`}
+        date={editing.date}
+        initialEntry={dayEntries.find((d) => d.date === editing.date)}
+        yesterdayEntry={dayEntries.find((d) => d.date === addDays(editing.date, -1))}
         settings={settings}
         targetDb={targetDb}
-        onDone={() => setEditing('none')}
+        onDone={() => setEditing(null)}
       />
     );
   }
@@ -139,10 +141,15 @@ export function TodayView({
           className="w-full min-h-[76px] rounded-2xl border border-slate-500 bg-slate-800/80 p-5 text-left space-y-1"
         >
           <div className="text-base font-semibold text-zinc-100">
-            Crisi aperta (inizio {formatTimeIt(openAttack.start)})
+            Crisi aperta (inizio{' '}
+            {toLocalDateKey(openAttack.start) !== todayKey &&
+              `${formatDateIt(toLocalDateKey(openAttack.start))} `}
+            {formatTimeIt(openAttack.start)})
           </div>
           <div className="text-sm text-zinc-300">
-            Tocca per intensità, farmaci o per segnare che è finita
+            {openHours >= 24
+              ? "Risulta aperta da più di un giorno. Se è già passata, tocca e scrivi quando è finita."
+              : 'Tocca per intensità, farmaci o per segnare che è finita'}
           </div>
         </button>
       ) : (
@@ -163,7 +170,7 @@ export function TodayView({
       <div className="space-y-3 pt-1">
         <button
           type="button"
-          onClick={() => setEditing('morning')}
+          onClick={() => setEditing({ kind: 'morning', date: todayKey })}
           className="w-full min-h-[68px] rounded-xl border border-zinc-800 bg-[#13171d] p-4 flex items-center justify-between text-left"
         >
           <div>
@@ -187,7 +194,7 @@ export function TodayView({
 
         <button
           type="button"
-          onClick={() => setEditing('evening')}
+          onClick={() => setEditing({ kind: 'evening', date: todayKey })}
           className="w-full min-h-[68px] rounded-xl border border-zinc-800 bg-[#13171d] p-4 flex items-center justify-between text-left"
         >
           <div>
@@ -225,10 +232,20 @@ export function TodayView({
         </p>
       )}
 
-      <p className="text-xs text-zinc-400">
-        Ieri ({formatDateIt(addDays(todayKey, -1))}):{' '}
-        {yesterdayEntry?.eveningDone ? 'giornata registrata' : 'non ancora compilata'}.
-      </p>
+      {yesterdayEntry?.eveningDone ? (
+        <p className="text-xs text-zinc-400">
+          Ieri ({formatDateIt(yesterdayKey)}): giornata registrata.
+        </p>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setEditing({ kind: 'evening', date: yesterdayKey })}
+          className="w-full min-h-[48px] rounded-xl border border-zinc-800 bg-[#11151b] px-4 flex items-center justify-between text-sm text-zinc-300"
+        >
+          <span>Ieri ({formatDateIt(yesterdayKey)}) non è compilato</span>
+          <span className="underline">Compila</span>
+        </button>
+      )}
     </div>
   );
 }

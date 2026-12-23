@@ -111,4 +111,35 @@ describe('Motore correlazioni (90 giorni sintetici, ciclo e intensità secondari
     expect(cycleRes!.withFactorTotal).toBe(6);
     expect(cycleRes!.strength).not.toBe('nessun indizio');
   });
+
+  const month = (fill: (i: number, attack: boolean) => Partial<DayEntry>) => {
+    const days: DayEntry[] = [];
+    const attacks: Attack[] = [];
+    for (let i = 0; i < 40; i++) {
+      const date = addDays('2026-08-01', i);
+      const attack = i % 4 === 0;
+      days.push({ date, morningDone: true, eveningDone: true, ...fill(i, attack) });
+      if (attack) {
+        attacks.push({ id: `x${i}`, start: `${date}T16:00:00`, end: `${date}T19:00:00`, intensity: [] });
+      }
+    }
+    return computeCorrelations(days, attacks);
+  };
+
+  it('un pranzo saltato prima della crisi viene contato come presente', () => {
+    const res = month((_, attack) => ({ meals: [{ type: 'pranzo', skipped: attack }] }));
+    const meal = res.results.find((r) => r.factorId === 'skipped_meal' && r.lagDays === 0)!;
+    expect(meal.contingencyCounts).toEqual({ a: 10, b: 0, c: 0, d: 30 });
+    expect(meal.strength).toBe('indizio più solido');
+  });
+
+  it('una cena saltata dopo l’inizio della crisi non conta come causa', () => {
+    const res = month((_, attack) => ({ meals: [{ type: 'cena', skipped: attack }] }));
+    expect(res.results.find((r) => r.factorId === 'skipped_meal' && r.lagDays === 0)).toBeUndefined();
+  });
+
+  it('uno spuntino saltato non è un pasto saltato', () => {
+    const res = month(() => ({ meals: [{ type: 'spuntini', skipped: true }] }));
+    expect(res.results.some((r) => r.factorId === 'skipped_meal')).toBe(false);
+  });
 });

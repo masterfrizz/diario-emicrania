@@ -59,9 +59,20 @@ export function circularMinutesDiff(a: number, b: number): number {
   return Math.min(diff, 1440 - diff);
 }
 
+const OPEN_ATTACK_LIMIT_MS = 72 * 3600 * 1000;
+
+/**
+ * Una crisi mai chiusa vale fino a 72 ore dall'inizio o dall'ultima intensità segnata:
+ * se ci si dimentica «È finita», i conteggi non crescono all'infinito.
+ */
+function openAttackEnd(attack: Attack, now: Date): Date {
+  const last = attack.intensity[attack.intensity.length - 1]?.time ?? attack.start;
+  return new Date(Math.min(now.getTime(), new Date(last).getTime() + OPEN_ATTACK_LIMIT_MS));
+}
+
 export function getAttackCoveredDays(attack: Attack, referenceNow: Date = new Date()): string[] {
   const startKey = toLocalDateKey(attack.start);
-  const endDate = attack.end ? new Date(attack.end) : referenceNow;
+  const endDate = attack.end ? new Date(attack.end) : openAttackEnd(attack, referenceNow);
   const endKey = toLocalDateKey(endDate);
   const days: string[] = [];
   let cursor = startKey;
@@ -88,4 +99,16 @@ export function formatTimeIt(iso: string): string {
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+/** Valore per <input type="datetime-local">, in ora locale. */
+export function isoToLocalInput(iso?: string): string {
+  if (!iso) return '';
+  const { date, time } = isoToLocalDateAndHHMM(iso);
+  return `${date}T${time}`;
+}
+
+export function localInputToIso(value: string): string | undefined {
+  const d = new Date(value);
+  return value && !Number.isNaN(d.getTime()) ? d.toISOString() : undefined;
 }

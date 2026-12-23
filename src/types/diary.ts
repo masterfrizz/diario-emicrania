@@ -97,6 +97,8 @@ export type Medication = {
     | 'altro';
   dose?: string;
   preventive: boolean;
+  /** Tolto dall'elenco ma conservato: le assunzioni passate restano nei conteggi. */
+  archived?: boolean;
 };
 
 export type Intake = {

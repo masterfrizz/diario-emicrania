@@ -10,7 +10,7 @@ import type {
   Medication,
   TagListKey,
 } from '../types/diary';
-import { toLocalDateKey } from '../utils/dates';
+import { addDays, toLocalDateKey } from '../utils/dates';
 import { generateSyntheticDemoData } from '../analysis/correlations';
 
 export const BACKUP_SCHEMA_VERSION = 2;
@@ -150,7 +150,9 @@ export const db = new MigraineDatabase('DiarioEmicraniaDB');
 export const demoDb = new MigraineDatabase('DiarioEmicraniaDemoDB');
 
 export async function populateDemoDatabase(): Promise<void> {
-  const { dayEntries, attacks } = generateSyntheticDemoData();
+  const { dayEntries, attacks } = generateSyntheticDemoData(
+    addDays(toLocalDateKey(new Date()), -89)
+  );
   await demoDb.transaction(
     'rw',
     [demoDb.dayEntries, demoDb.attacks, demoDb.medications, demoDb.intakes, demoDb.settings],
@@ -227,14 +229,92 @@ export async function getOrCreateSettings(targetDb: MigraineDatabase = db): Prom
   return DEFAULT_SETTINGS;
 }
 
-export async function saveDayEntry(
-  entry: DayEntry,
+/** Aggiorna solo i campi indicati: non riscrive impostazioni cambiate nel frattempo. */
+export async function updateSettings(
+  patch: Partial<Omit<AppSettings, 'id'>>,
   targetDb: MigraineDatabase = db
 ): Promise<void> {
-  await targetDb.dayEntries.put({
-    ...entry,
-    updatedAt: new Date().toISOString(),
+  await targetDb.transaction('rw', targetDb.settings, async () => {
+    const current = (await targetDb.settings.get('main')) ?? DEFAULT_SETTINGS;
+    await targetDb.settings.put({ ...current, ...patch });
   });
+}
+
+/** Modifica una giornata partendo da ciò che è salvato adesso, non da una copia vecchia. */
+export async function patchDayEntry(
+  date: string,
+  patch: Partial<Omit<DayEntry, 'date'>>,
+  targetDb: MigraineDatabase = db
+): Promise<void> {
+  await targetDb.transaction('rw', targetDb.dayEntries, async () => {
+    const current = await targetDb.dayEntries.get(date);
+    await targetDb.dayEntries.put({
+      morningDone: false,
+      eveningDone: false,
+      ...current,
+      ...patch,
+      date,
+      updatedAt: new Date().toISOString(),
+    });
+  });
+}
+
+export function newId(prefix: string): string {
+  return typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+/** Avvia una crisi. Con un doppio tocco restituisce quella già aperta, non ne crea due. */
+export async function startCrisis(targetDb: MigraineDatabase = db): Promise<string> {
+  return targetDb.transaction('rw', targetDb.attacks, async () => {
+    const open = (await targetDb.attacks.toArray()).find((a) => !a.end);
+    if (open) return open.id;
+    const id = newId('crisi');
+    await targetDb.attacks.put({ id, start: new Date().toISOString(), intensity: [] });
+    return id;
+  });
+}
+
+/** Un tocco entro 2 minuti dal precedente corregge il valore, non aggiunge una misura. */
+export async function recordIntensity(
+  attackId: string,
+  value: number,
+  targetDb: MigraineDatabase = db,
+  now: Date = new Date()
+): Promise<void> {
+  await targetDb.attacks
+    .where('id')
+    .equals(attackId)
+    .modify((a) => {
+      const last = a.intensity[a.intensity.length - 1];
+      const correcting =
+        last && (Boolean(a.end) || now.getTime() - new Date(last.time).getTime() < 2 * 60 * 1000);
+      if (correcting) {
+        a.intensity = [...a.intensity.slice(0, -1), { ...last, value }];
+      } else {
+        a.intensity = [...a.intensity, { time: a.end ? a.start : now.toISOString(), value }];
+      }
+    });
+}
+
+/** Un farmaco già usato si archivia: cancellarlo farebbe sparire le assunzioni dai conteggi. */
+export async function removeMedication(id: string, targetDb: MigraineDatabase = db): Promise<void> {
+  await targetDb.transaction('rw', targetDb.medications, targetDb.intakes, async () => {
+    const used = await targetDb.intakes.where('medicationId').equals(id).count();
+    if (used > 0) await targetDb.medications.update(id, { archived: true });
+    else await targetDb.medications.delete(id);
+  });
+}
+
+export function tagIdFromLabel(label: string): string {
+  const id = label
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return id || newId('voce');
 }
 
 export async function createBackupPayload(
@@ -259,6 +339,14 @@ export async function createBackupPayload(
       settings,
     },
   };
+}
+
+function isDateKey(v: unknown): boolean {
+  return typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+}
+
+function isIsoDate(v: unknown): boolean {
+  return typeof v === 'string' && !Number.isNaN(new Date(v).getTime());
 }
 
 export function validateBackupPayload(raw: unknown): {
@@ -287,7 +375,7 @@ export function validateBackupPayload(raw: unknown): {
     return { valid: false, error: 'Struttura dei dati incompleta o danneggiata.' };
   }
   for (const d of data.dayEntries) {
-    if (!d || typeof d !== 'object' || typeof (d as DayEntry).date !== 'string') {
+    if (!d || typeof d !== 'object' || !isDateKey((d as DayEntry).date)) {
       return { valid: false, error: 'Una voce giornaliera è priva di data valida.' };
     }
   }
@@ -296,14 +384,60 @@ export function validateBackupPayload(raw: unknown): {
       !a ||
       typeof a !== 'object' ||
       typeof (a as Attack).id !== 'string' ||
-      typeof (a as Attack).start !== 'string'
+      !isIsoDate((a as Attack).start) ||
+      ((a as Attack).end !== undefined && !isIsoDate((a as Attack).end)) ||
+      !Array.isArray((a as Attack).intensity)
     ) {
       return { valid: false, error: 'Una crisi registrata ha campi obbligatori mancanti.' };
+    }
+  }
+  for (const m of data.medications) {
+    if (!m || typeof (m as Medication).id !== 'string' || typeof (m as Medication).name !== 'string') {
+      return { valid: false, error: 'Un farmaco in elenco ha campi obbligatori mancanti.' };
+    }
+  }
+  for (const i of data.intakes) {
+    if (!i || typeof (i as Intake).id !== 'string' || !isIsoDate((i as Intake).time)) {
+      return { valid: false, error: "Un'assunzione di farmaco ha campi obbligatori mancanti." };
     }
   }
   return { valid: true, payload: obj as unknown as BackupPayload };
 }
 
+function mergeSettings(current: AppSettings, incoming: Partial<AppSettings>): AppSettings {
+  const customLists = { ...current.customLists };
+  (Object.keys(customLists) as TagListKey[]).forEach((k) => {
+    const known = new Set(customLists[k].map((t) => t.id));
+    const extra = (incoming.customLists?.[k] ?? []).filter((t) => !known.has(t.id));
+    customLists[k] = [...customLists[k], ...extra];
+  });
+  return {
+    ...current,
+    doctorQuestions: current.doctorQuestions || incoming.doctorQuestions,
+    weatherLocation: current.weatherLocation ?? incoming.weatherLocation,
+    customLists,
+  };
+}
+
+const dropUndefined = <T extends object>(o: T): T =>
+  Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
+
+/** Tiene i campi compilati in almeno una delle due; se ci sono in entrambe, vale la più recente. */
+function mergeDay(mine: DayEntry, incoming: DayEntry): DayEntry {
+  const incomingNewer = (incoming.updatedAt ?? '') > (mine.updatedAt ?? '');
+  const [older, newer] = incomingNewer ? [mine, incoming] : [incoming, mine];
+  return {
+    ...older,
+    ...dropUndefined(newer),
+    morningDone: mine.morningDone || incoming.morningDone,
+    eveningDone: mine.eveningDone || incoming.eveningDone,
+  };
+}
+
+/**
+ * «Unisci» non perde nulla di ciò che c'è sul telefono: aggiunge ciò che manca e,
+ * per la stessa giornata, combina i campi delle due versioni.
+ */
 export async function importBackupPayload(
   payload: BackupPayload,
   mode: 'merge' | 'replace',
@@ -320,6 +454,24 @@ export async function importBackupPayload(
           targetDb.medications.clear(),
           targetDb.intakes.clear(),
         ]);
+      }
+      if (mode === 'merge') {
+        for (const incoming of payload.data.dayEntries) {
+          const mine = await targetDb.dayEntries.get(incoming.date);
+          await targetDb.dayEntries.put(mine ? mergeDay(mine, incoming) : incoming);
+        }
+        const addMissing = async <T extends { id: string }>(table: Table<T, string>, rows: T[]) => {
+          const have = new Set(await table.toCollection().primaryKeys());
+          await table.bulkPut(rows.filter((r) => !have.has(r.id)));
+        };
+        await addMissing(targetDb.attacks, payload.data.attacks);
+        await addMissing(targetDb.medications, payload.data.medications);
+        await addMissing(targetDb.intakes, payload.data.intakes);
+        if (payload.data.settings) {
+          const current = normalizeSettings(await targetDb.settings.get('main'));
+          await targetDb.settings.put(mergeSettings(current, payload.data.settings));
+        }
+        return;
       }
       if (payload.data.dayEntries.length) {
         await targetDb.dayEntries.bulkPut(payload.data.dayEntries);
@@ -341,11 +493,7 @@ export async function importBackupPayload(
 }
 
 export async function markBackupCompleted(targetDb: MigraineDatabase = db): Promise<void> {
-  const settings = await getOrCreateSettings(targetDb);
-  await targetDb.settings.put({
-    ...settings,
-    lastBackupAt: new Date().toISOString(),
-  });
+  await updateSettings({ lastBackupAt: new Date().toISOString() }, targetDb);
 }
 
 export async function wipeAllData(targetDb: MigraineDatabase = db): Promise<void> {
@@ -371,7 +519,13 @@ export async function exportDaysCsv(targetDb: MigraineDatabase = db): Promise<st
     targetDb.attacks.toArray(),
   ]);
   const esc = (v: unknown) => {
-    const s = v === undefined || v === null ? '' : String(v);
+    // Excel italiano: decimali con la virgola, altrimenti 7.5 diventa una data.
+    const s =
+      v === undefined || v === null
+        ? ''
+        : typeof v === 'number'
+          ? String(v).replace('.', ',')
+          : String(v);
     return `"${s.replace(/"/g, '""')}"`;
   };
   const header = [
@@ -393,9 +547,17 @@ export async function exportDaysCsv(targetDb: MigraineDatabase = db): Promise<st
     'CrisiIniziate',
     'IntensitaMax',
     'Nota',
-  ].join(',');
+  ].join(';');
 
-  const rows = days.map((d) => {
+  // Anche i giorni con una crisi ma senza check-in.
+  const byDate = new Map<string, DayEntry>(days.map((d) => [d.date, d]));
+  for (const a of attacks) {
+    const date = toLocalDateKey(a.start);
+    if (!byDate.has(date)) byDate.set(date, { date, morningDone: false, eveningDone: false });
+  }
+  const allDays = [...byDate.values()].sort((x, y) => x.date.localeCompare(y.date));
+
+  const rows = allDays.map((d) => {
     const dayAttacks = attacks.filter((a) => toLocalDateKey(a.start) === d.date);
     const maxInt = dayAttacks.flatMap((a) => a.intensity.map((i) => i.value));
     return [
@@ -419,8 +581,8 @@ export async function exportDaysCsv(targetDb: MigraineDatabase = db): Promise<st
       d.note ?? '',
     ]
       .map(esc)
-      .join(',');
+      .join(';');
   });
 
-  return [header, ...rows].join('\n');
+  return '\uFEFF' + [header, ...rows].join('\r\n');
 }

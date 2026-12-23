@@ -2,7 +2,18 @@ import { jsPDF } from 'jspdf';
 import type { AppSettings, Attack, DayEntry, Intake, Medication } from '../types/diary';
 import { computeMonthlyBreakdown } from '../analysis/counters';
 import { computeCorrelations } from '../analysis/correlations';
-import { addDays, toLocalDateKey } from '../utils/dates';
+import { addDays, getAttackCoveredDays, toLocalDateKey } from '../utils/dates';
+
+/** I caratteri base del PDF non hanno simboli come ≥ o emoji: uno solo rovina tutta la riga. */
+export function pdfSafe(text: string): string {
+  return text
+    .replace(/≥\s*/g, 'almeno ')
+    .replace(/≤\s*/g, 'al massimo ')
+    .replace(/→/g, '->')
+    .replace(/[‘’]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/[^\n\x20-\x7E\u00A0-\u00FF\u2022\u2013\u2014\u2026\u20AC]/gu, '');
+}
 
 export async function generateDoctorReportPdf(params: {
   months: 1 | 3 | 6;
@@ -41,7 +52,17 @@ export async function generateDoctorReportPdf(params: {
     25
   );
 
-  const monthly = computeMonthlyBreakdown(dayEntries, attacks, intakes, medications, months, now);
+  const [fromYear, fromMonth] = startCutoff.split('-').map(Number);
+  const monthRows = (now.getFullYear() - fromYear) * 12 + now.getMonth() + 1 - fromMonth + 1;
+  const monthly = computeMonthlyBreakdown(
+    dayEntries,
+    attacks,
+    intakes,
+    medications,
+    monthRows,
+    now,
+    startCutoff
+  );
 
   let y = 34;
   doc.setFont('helvetica', 'bold');
@@ -65,7 +86,8 @@ export async function generateDoctorReportPdf(params: {
   for (const row of monthly) {
     doc.setDrawColor(220, 225, 230);
     doc.line(14, y + 6, 196, y + 6);
-    doc.text(row.label, 16, y + 4.5);
+    const partial = startCutoff.startsWith(row.monthKey) && !startCutoff.endsWith('-01');
+    doc.text(partial ? `${row.label} (dal ${startCutoff.slice(8)})` : row.label, 16, y + 4.5);
     doc.text(String(row.headacheDays), 54, y + 4.5);
     doc.text(String(row.migraineDays), 86, y + 4.5);
     doc.text(row.avgIntensity !== null ? `${row.avgIntensity}/10` : '-', 118, y + 4.5);
@@ -122,7 +144,7 @@ export async function generateDoctorReportPdf(params: {
     for (const st of medEff.values()) {
       const pct = Math.round((st.relief / st.total) * 100);
       doc.text(
-        `• ${st.name} (${st.cls}): sollievo nel ${pct}% dei casi (${st.relief}/${st.total}, scomparso ${st.full})`,
+        pdfSafe(`• ${st.name} (${st.cls}): sollievo nel ${pct}% dei casi (${st.relief}/${st.total}, scomparso ${st.full})`),
         16,
         y
       );
@@ -130,7 +152,7 @@ export async function generateDoctorReportPdf(params: {
     }
   }
 
-  const preventiveMeds = medications.filter((m) => m.preventive);
+  const preventiveMeds = medications.filter((m) => m.preventive && !m.archived);
   if (preventiveMeds.length > 0) {
     y += 4;
     doc.setFont('helvetica', 'bold');
@@ -138,7 +160,7 @@ export async function generateDoctorReportPdf(params: {
     y += 5;
     doc.setFont('helvetica', 'normal');
     for (const pm of preventiveMeds) {
-      doc.text(`• ${pm.name}${pm.dose ? ` (${pm.dose})` : ''}`, 16, y);
+      doc.text(pdfSafe(`• ${pm.name}${pm.dose ? ` (${pm.dose})` : ''}`), 16, y);
       y += 5;
     }
   }
@@ -154,9 +176,10 @@ export async function generateDoctorReportPdf(params: {
   const entryMap = new Map(dayEntries.map((e) => [e.date, e]));
   const maxIntensityByDay = new Map<string, number>();
   for (const a of attacks) {
-    const val = a.intensity.length ? Math.max(...a.intensity.map((i) => i.value)) : 1;
-    const dKey = toLocalDateKey(a.start);
-    maxIntensityByDay.set(dKey, Math.max(maxIntensityByDay.get(dKey) ?? 0, val));
+    const val = a.intensity.length ? Math.max(...a.intensity.map((i) => i.value)) : -1;
+    for (const dKey of getAttackCoveredDays(a, now)) {
+      maxIntensityByDay.set(dKey, Math.max(maxIntensityByDay.get(dKey) ?? -1, val));
+    }
   }
 
   for (const row of monthly) {
@@ -170,12 +193,17 @@ export async function generateDoctorReportPdf(params: {
     let x = 36;
     for (let day = 1; day <= daysInMonth; day++) {
       const dKey = `${row.monthKey}-${String(day).padStart(2, '0')}`;
+      if (dKey < startCutoff || dKey > todayKey) {
+        x += 5;
+        continue;
+      }
       const intVal = maxIntensityByDay.get(dKey);
       const entry = entryMap.get(dKey);
       const compiled = Boolean(entry && (entry.morningDone || entry.eveningDone));
 
-      if (intVal !== undefined && intVal > 0) {
-        if (intVal >= 7) doc.setFillColor(185, 65, 65);
+      if (intVal !== undefined) {
+        if (intVal < 0) doc.setFillColor(150, 160, 175);
+        else if (intVal >= 7) doc.setFillColor(185, 65, 65);
         else if (intVal >= 4) doc.setFillColor(215, 130, 60);
         else doc.setFillColor(220, 185, 80);
       } else if (compiled) {
@@ -191,10 +219,10 @@ export async function generateDoctorReportPdf(params: {
 
   y += 2;
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8);
+  doc.setFontSize(6.8);
   doc.setTextColor(90, 95, 105);
   doc.text(
-    'Legenda: Grigio chiaro = non compilato | Verde tenue = senza dolore | Giallo = lieve (1-3) | Arancio = moderato (4-6) | Rosso = forte (7-10)',
+    'Legenda: Grigio chiaro = non compilato | Verde tenue = senza dolore | Giallo = lieve (0-3) | Arancio = moderato (4-6) | Rosso = forte (7-10) | Grigio-blu = crisi senza intensità',
     14,
     y
   );
@@ -238,12 +266,16 @@ export async function generateDoctorReportPdf(params: {
 
   doc.text(`• Crisi totali nel periodo: ${periodAttacks.length}`, 16, y);
   y += 5.5;
-  doc.text(`• Sintomi più frequenti: ${topSymptoms || 'nessuno registrato'}`, 16, y);
-  y += 5.5;
-  doc.text(`• Aura riferita: ${topAura || 'nessuna registrata'}`, 16, y);
+  const symLines = doc.splitTextToSize(
+    pdfSafe(`• Sintomi più frequenti: ${topSymptoms || 'nessuno registrato'}`),
+    178
+  );
+  doc.text(symLines, 16, y);
+  y += symLines.length * 4.5 + 1;
+  doc.text(pdfSafe(`• Aura riferita: ${topAura || 'nessuna registrata'}`), 16, y);
   y += 5.5;
   doc.text(
-    `• Impatto: ${impactReduced} crisi con attività ridotta, ${impactBed} a letto, ${missedWork} giorni con lavoro/studio persi`,
+    `• Impatto: ${impactReduced} crisi con attività ridotta, ${impactBed} a letto, ${missedWork} con lavoro/studio persi`,
     16,
     y
   );
@@ -254,7 +286,11 @@ export async function generateDoctorReportPdf(params: {
   doc.setFontSize(12);
   doc.setTextColor(25, 35, 45);
   doc.text('4. Possibili fattori osservati (indizi statistici, non cause)', 14, y);
-  y += 7;
+  y += 5;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.text('Calcolati su tutto il diario, non solo sul periodo del report.', 14, y);
+  y += 6;
 
   const foodLabels = Object.fromEntries(settings.customLists.foodTags.map((i) => [i.id, i.label]));
   const envLabels = Object.fromEntries(settings.customLists.environment.map((i) => [i.id, i.label]));
@@ -276,7 +312,7 @@ export async function generateDoctorReportPdf(params: {
       y += 8;
     } else {
       for (const r of relevant) {
-        const lines = doc.splitTextToSize(`• [${r.strength}] ${r.summaryText}`, 178);
+        const lines = doc.splitTextToSize(pdfSafe(`• [${r.strength}] ${r.summaryText}`), 178);
         doc.text(lines, 16, y);
         y += lines.length * 4.5 + 2;
       }
@@ -294,8 +330,15 @@ export async function generateDoctorReportPdf(params: {
   const notesText =
     doctorQuestions.trim() ||
     'Nessuna nota aggiuntiva inserita prima della generazione del report.';
-  const noteLines = doc.splitTextToSize(notesText, 180);
-  doc.text(noteLines, 14, y);
+  const noteLines: string[] = doc.splitTextToSize(pdfSafe(notesText), 180);
+  const maxLines = Math.max(1, Math.floor((278 - y) / 4.2));
+  doc.text(
+    noteLines.length > maxLines
+      ? [...noteLines.slice(0, maxLines - 1), '(testo troppo lungo: il resto è nell\'app)']
+      : noteLines,
+    14,
+    y
+  );
 
   doc.setFontSize(8);
   doc.setTextColor(110, 115, 125);

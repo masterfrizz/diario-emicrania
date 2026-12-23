@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import type {
   AppSettings,
   DayEntry,
@@ -7,8 +7,10 @@ import type {
   MealType,
   TagListKey,
 } from '../types/diary';
-import { db, saveDayEntry } from '../db/database';
-import { NullableScale, TriStateToggle } from './FormControls';
+import { db, patchDayEntry, tagIdFromLabel, updateSettings } from '../db/database';
+import { formatDateIt } from '../utils/dates';
+import { useDraft } from '../utils/useDraft';
+import { FormNotice, NullableScale, TriStateToggle } from './FormControls';
 
 const MEAL_LABELS: Record<MealType, string> = {
   colazione: 'Colazione',
@@ -30,6 +32,30 @@ const SECTION_LABELS: Record<EveningSectionId, string> = {
   ciclo: 'Ciclo mestruale',
 };
 
+/** Solo i campi di questo modulo: sonno e meteo della stessa giornata non vengono toccati. */
+function eveningFields(e: DayEntry): Partial<Omit<DayEntry, 'date'>> {
+  return {
+    stress: e.stress,
+    mood: e.mood,
+    anxiety: e.anxiety,
+    fatigue: e.fatigue,
+    emotions: e.emotions,
+    stressfulEvent: e.stressfulEvent,
+    meals: e.meals,
+    foodTags: e.foodTags,
+    alcohol: e.alcohol,
+    caffeine: e.caffeine,
+    water: e.water,
+    exercise: e.exercise,
+    screenHours: e.screenHours,
+    smoking: e.smoking,
+    factors: e.factors,
+    health: e.health,
+    cycle: e.cycle,
+    note: e.note,
+  };
+}
+
 export function EveningCheckIn({
   date,
   initialEntry,
@@ -45,13 +71,20 @@ export function EveningCheckIn({
   targetDb?: typeof db;
   onDone: () => void;
 }) {
-  const [entry, setEntry] = useState<DayEntry>(
+  const {
+    value: entry,
+    setValue: setEntry,
+    restored,
+    clearDraft,
+  } = useDraft<DayEntry>(
+    `sera:${targetDb.name}:${date}`,
     initialEntry ?? {
       date,
       morningDone: false,
       eveningDone: false,
     }
   );
+  const [saveError, setSaveError] = useState(false);
   const [openSection, setOpenSection] = useState<EveningSectionId | null>('mente');
   const [customizingSections, setCustomizingSections] = useState(false);
   const [quickAddTarget, setQuickAddTarget] = useState<TagListKey | null>(null);
@@ -63,10 +96,10 @@ export function EveningCheckIn({
       ...prev,
       meals: yesterdayEntry.meals ? yesterdayEntry.meals.map((m) => ({ ...m })) : prev.meals,
       caffeine: yesterdayEntry.caffeine ? { ...yesterdayEntry.caffeine } : prev.caffeine,
-      water: yesterdayEntry.water,
+      water: yesterdayEntry.water ?? prev.water,
       exercise: yesterdayEntry.exercise ? { ...yesterdayEntry.exercise } : prev.exercise,
-      screenHours: yesterdayEntry.screenHours,
-      smoking: yesterdayEntry.smoking,
+      screenHours: yesterdayEntry.screenHours ?? prev.screenHours,
+      smoking: yesterdayEntry.smoking ?? prev.smoking,
     }));
   };
 
@@ -91,19 +124,18 @@ export function EveningCheckIn({
   const handleAddQuickTag = async (listKey: TagListKey) => {
     const label = quickAddLabel.trim();
     if (!label) return;
-    const id = label
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '_')
-      .replace(/^_|_$/g, '');
+    const id = tagIdFromLabel(label);
     const currentList = settings.customLists[listKey];
     if (!currentList.some((x) => x.id === id)) {
-      await targetDb.settings.put({
-        ...settings,
-        customLists: {
-          ...settings.customLists,
-          [listKey]: [...currentList, { id, label, hidden: false }],
+      await updateSettings(
+        {
+          customLists: {
+            ...settings.customLists,
+            [listKey]: [...currentList, { id, label, hidden: false }],
+          },
         },
-      });
+        targetDb
+      );
     }
     setQuickAddLabel('');
     setQuickAddTarget(null);
@@ -114,25 +146,29 @@ export function EveningCheckIn({
     const target = idx + dir;
     if (target < 0 || target >= order.length) return;
     [order[idx], order[target]] = [order[target], order[idx]];
-    await targetDb.settings.put({ ...settings, eveningSectionOrder: order });
+    await updateSettings({ eveningSectionOrder: order }, targetDb);
   };
 
   const toggleHideSection = async (sec: EveningSectionId) => {
     const hidden = settings.hiddenEveningSections.includes(sec)
       ? settings.hiddenEveningSections.filter((s) => s !== sec)
       : [...settings.hiddenEveningSections, sec];
-    await targetDb.settings.put({ ...settings, hiddenEveningSections: hidden });
+    await updateSettings({ hiddenEveningSections: hidden }, targetDb);
   };
 
   const handleSave = async () => {
-    await saveDayEntry(
-      {
-        ...entry,
-        date,
-        eveningDone: true,
-      },
-      targetDb
-    );
+    try {
+      await patchDayEntry(date, { ...eveningFields(entry), eveningDone: true }, targetDb);
+    } catch {
+      setSaveError(true);
+      return;
+    }
+    clearDraft();
+    onDone();
+  };
+
+  const handleCancel = () => {
+    clearDraft();
     onDone();
   };
 
@@ -231,7 +267,10 @@ export function EveningCheckIn({
   return (
     <div className="space-y-4 pb-6">
       <div className="flex items-center justify-between gap-2">
-        <h2 className="text-lg font-semibold text-zinc-100">Com&apos;è andata oggi</h2>
+        <div>
+          <p className="text-xs text-zinc-400">{formatDateIt(date)}</p>
+          <h2 className="text-lg font-semibold text-zinc-100">Com&apos;è andata la giornata</h2>
+        </div>
         <div className="flex gap-2">
           {yesterdayEntry && (
             <button
@@ -694,10 +733,12 @@ export function EveningCheckIn({
         />
       </label>
 
+      <FormNotice restored={restored} saveError={saveError} />
+
       <div className="flex gap-3">
         <button
           type="button"
-          onClick={onDone}
+          onClick={handleCancel}
           className="min-h-[52px] flex-1 rounded-xl border border-zinc-800 bg-[#13171d] text-sm text-zinc-300"
         >
           Annulla
